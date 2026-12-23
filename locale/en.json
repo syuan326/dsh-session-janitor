@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session janitor",
+    "description": "Scans DeepSeek Harness session files and previews lossless slimming: strips per-token stream chunks and duplicate read metadata lines, offloads long tool output, and adds a compact Trash button in the left sidebar Sessions header to inspect, restore, or purge backups. Starts in dry-run mode (no writes); active and recently modified sessions are protected."
+  }
+}

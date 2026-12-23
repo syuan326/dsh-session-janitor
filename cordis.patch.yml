@@ -1,0 +1,18 @@
+# DeepSeek Harness bundle patch for dsh-session-janitor
+# 纯后端会话治理插件：扫描体积、无损瘦身（剥离 stream 分片/去重 read meta.lines/外置大载荷）、回收站软删与恢复
+# 首次启用默认 dryRun: true（仅预览不改动文件），确认预览报告后再传 apply: true 或将 dryRun 改为 false
+- insert:
+    - id: session-janitor
+      name: dsh-session-janitor
+      config:
+        dryRun: true
+        activeGuardMinutes: 30
+        trashRetentionDays: 7
+        archivedOlderThanDays: 30
+        emptyOlderThanDays: 3
+        inactiveOlderThanDays: 90
+        stripAssistantStream: true
+        stripReadMetaLines: true
+        offloadThresholdBytes: 20480
+        keepHeadChars: 400
+        keepTailChars: 200
