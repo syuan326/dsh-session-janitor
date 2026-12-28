@@ -149,12 +149,24 @@ export function buildJanitorConfig(raw = {}) {
   }
 }
 
-export async function readArchivedSessionIds(workspaceJsonPath) {
+async function readWorkspaceIndex(workspaceJsonPath) {
   const archived = new Set()
+  const workspacePaths = new Map()
   try {
     const raw = await fs.readFile(workspaceJsonPath, 'utf8')
     const wsJson = JSON.parse(raw)
-    if (!wsJson || typeof wsJson !== 'object') return archived
+    if (!wsJson || typeof wsJson !== 'object') return { archived, workspacePaths }
+
+    // A v3 member's cwd may differ from every directory in its workspace.
+    const tables = wsJson.tables ?? wsJson
+    for (const ws of Object.values(tables.workspaces ?? {})) {
+      if (!Array.isArray(ws?.sessionIds)) continue
+      const resources = tables.environments?.[ws.defaultEnvironmentId]?.resources
+      const dirs = Array.isArray(resources)
+        ? resources.filter(r => r?.kind === 'dir').map(r => r.path) : [ws.path]
+      const paths = dirs.filter(dir => typeof dir === 'string' && dir)
+      for (const id of ws.sessionIds) workspacePaths.set(id, paths)
+    }
 
     const lists = [
       wsJson.archivedSessions,
@@ -187,7 +199,11 @@ export async function readArchivedSessionIds(workspaceJsonPath) {
   } catch {
     // workspace.json absent or unreadable
   }
-  return archived
+  return { archived, workspacePaths }
+}
+
+export async function readArchivedSessionIds(workspaceJsonPath) {
+  return (await readWorkspaceIndex(workspaceJsonPath)).archived
 }
 
 async function listSessionFiles(rootDir, maxDepth = 4) {
@@ -243,9 +259,9 @@ function buildOffloadStub(originalBytes, offloadFile, text, headChars, tailChars
 }
 
 export async function scanSessions(config, activeSessionIds = new Set()) {
-  const [files, archivedSet] = await Promise.all([
+  const [files, { archived: archivedSet, workspacePaths }] = await Promise.all([
     listSessionFiles(config.sessionsDir),
-    readArchivedSessionIds(config.workspaceJsonPath),
+    readWorkspaceIndex(config.workspaceJsonPath),
   ])
   const guardMs = config.activeGuardMinutes * 60_000
   const now = Date.now()
@@ -331,6 +347,7 @@ export async function scanSessions(config, activeSessionIds = new Set()) {
       version: Number(header.version) || 0,
       title: title || header.id,
       cwd: String(header.cwd || ''),
+      workspacePaths: workspacePaths.get(header.id) ?? [],
       origin: String(header.origin || ''),
       archived: archivedSet.has(header.id),
       createdAt: Number(header.createdAt) || stat.birthtimeMs || stat.mtimeMs,
@@ -538,46 +555,70 @@ export async function slimSessionFile(filePath, config, opts = {}) {
   }
 }
 
+// Point lookup only. Never fall back to the age-based prune rules on a missing id.
+export async function trashOneSession(sessionId, config, { persistence, isActive, displayTitle }) {
+  if (typeof sessionId !== 'string' || !/^[\w-][\w.-]{0,159}$/.test(sessionId)) throw new Error('无效的会话 ID')
+  if (config.dryRun) throw new Error('回收站处于仅预览模式，请先在插件设置中关闭 dryRun。')
+  if (!persistence?.reserveDeletion) throw new Error('当前存储服务不支持安全移动会话。')
+  const checkActive = () => {
+    if (isActive(sessionId)) throw new Error('会话仍在使用或刚刚关闭，请切换到其他会话，稍后再试。')
+  }
+  checkActive()
+  // Only use the write lease. The native delete operation would destroy history.
+  const lease = await persistence.reserveDeletion(sessionId)
+  try {
+    const snapshot = await persistence.stat(sessionId)
+    if (!snapshot || snapshot.header.id !== sessionId) throw new Error('未找到该会话，请刷新会话列表。')
+    if (snapshot.location?.kind !== 'jsonl') throw new Error('仅支持已保存的 JSONL 会话。')
+    const filePath = snapshot.location.path
+    const root = await fs.realpath(config.sessionsDir)
+    const relative = path.relative(root, await fs.realpath(filePath))
+    const stat = await fs.lstat(filePath)
+    if (!stat.isFile() || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || !/\.jsonl(?:\.zstd)?$/.test(filePath)) {
+      throw new Error('会话文件不在受管目录内。')
+    }
+    if (/^session\.v\d+\.jsonl/.test(path.basename(filePath))) {
+      const logs = (await fs.readdir(path.dirname(filePath))).filter(n => /^session\.v\d+\.jsonl(?:\.zstd)?$/.test(n))
+      if (logs.length !== 1) throw new Error('该会话有多个版本的日志，未移动任何文件。')
+    }
+    const remaining = stat.mtimeMs + config.activeGuardMinutes * 60_000 - Date.now()
+    if (remaining > 0) throw new Error(`会话刚有更新，仍在保护期内，请约 ${Math.ceil(remaining / 60_000)} 分钟后再试。`)
+    checkActive()
+    return await moveSessionToTrash({
+      sessionId, filePath, cwd: snapshot.header.cwd || '',
+      title: typeof displayTitle === 'string' && displayTitle.trim() ? displayTitle.trim().slice(0, 512) : sessionId,
+    }, config)
+  } finally {
+    await lease.release()
+  }
+}
+
 export async function moveSessionToTrash(item, config) {
   if (item.isProtectedActive) {
     throw new Error(`Session ${item.sessionId} is active or within guard window`)
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const bucketDir = path.join(config.trashDir, `deleted_${stamp}_${item.sessionId}`)
-  await fs.mkdir(bucketDir, { recursive: true })
+  await fs.mkdir(config.trashDir, { recursive: true })
+  await fs.mkdir(bucketDir, { mode: 0o700 })
 
-  const destFile = path.join(bucketDir, path.basename(item.filePath))
-  await fs.rename(item.filePath, destFile)
-
-  // 若存在对应的投影缓存文件，一并移入回收站并在 manifest 记录原路径
-  let projCacheOriginal = null
+  // Persist the restore instructions before moving the only copy of the log.
   const projPath = path.join(config.projCacheDir, `${item.sessionId}.json`)
+  const manifestPath = path.join(bucketDir, 'manifest.json')
+  const cache = await fs.lstat(projPath).catch(() => null)
   try {
-    await fs.stat(projPath)
-    await fs.rename(projPath, path.join(bucketDir, `${item.sessionId}.projcache.json`))
-    projCacheOriginal = projPath
-  } catch {
-    // projection cache file absent
+    await fs.writeFile(manifestPath, JSON.stringify({
+      kind: 'deleted-session', sessionId: item.sessionId, title: item.title,
+      originalPath: item.filePath, projCacheOriginal: cache?.isFile() ? projPath : null,
+      cwd: item.cwd, movedAt: Date.now(),
+    }, null, 2), { flag: 'wx', flush: true })
+    await fs.rename(item.filePath, path.join(bucketDir, path.basename(item.filePath)))
+  } catch (error) {
+    await fs.unlink(manifestPath).catch(() => {})
+    await fs.rmdir(bucketDir).catch(() => {})
+    throw error
   }
-
-  await fs.writeFile(
-    path.join(bucketDir, 'manifest.json'),
-    JSON.stringify(
-      {
-        kind: 'deleted-session',
-        sessionId: item.sessionId,
-        title: item.title,
-        originalPath: item.filePath,
-        projCacheOriginal,
-        cwd: item.cwd,
-        movedAt: Date.now(),
-      },
-      null,
-      2,
-    ),
-    'utf8',
-  )
-
+  if (cache?.isFile()) await fs.rename(projPath, path.join(bucketDir, `${item.sessionId}.projcache.json`)).catch(() => {})
   return bucketDir
 }
 
@@ -688,14 +729,21 @@ export async function restoreTrashBucket(bucketName, config) {
   const sessionId = String(manifest.sessionId || '')
   const savedFile = path.join(bucketDir, path.basename(manifest.originalPath))
   await fs.mkdir(path.dirname(manifest.originalPath), { recursive: true })
-  await fs.copyFile(savedFile, manifest.originalPath)
+  // Restoring an old trash entry must not overwrite a resumed conversation.
+  const mode = manifest.kind === 'deleted-session' ? fs.constants.COPYFILE_EXCL : 0
+  try {
+    await fs.copyFile(savedFile, manifest.originalPath, mode)
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Error('该会话已存在，未覆盖现有记录。')
+    throw error
+  }
 
   let restoredProjCache = null
   if (manifest.projCacheOriginal && sessionId) {
     const savedProj = path.join(bucketDir, `${sessionId}.projcache.json`)
     try {
       await fs.mkdir(path.dirname(manifest.projCacheOriginal), { recursive: true })
-      await fs.copyFile(savedProj, manifest.projCacheOriginal)
+      await fs.copyFile(savedProj, manifest.projCacheOriginal, mode)
       restoredProjCache = manifest.projCacheOriginal
     } catch {
       // ignore missing projcache backup
@@ -787,6 +835,7 @@ export function selectPruneCandidates(items, config, opts = {}) {
     if (item.isProtectedActive) return false
     if (explicitIds) return explicitIds.has(item.sessionId)
     if (item.cwd && keepSet.has(path.resolve(item.cwd))) return false
+    if (item.workspacePaths?.some(dir => keepSet.has(path.resolve(dir)))) return false
 
     const ageDays = (now - item.mtimeMs) / 86_400_000
     if (item.archived && ageDays >= config.prune.archivedOlderThanDays) return true

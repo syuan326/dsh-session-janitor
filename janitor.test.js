@@ -75,7 +75,10 @@ test('dsh-session-janitor: scan, slim (jsonl + zstd), prune & restore', async ()
   await fs.writeFile(path.join(projCacheDir, `${s1}.json`), JSON.stringify({ id: s1 }), 'utf8')
   await fs.writeFile(
     path.join(storagesDir, 'workspace.json'),
-    JSON.stringify({ global: { archivedSessionIds: [s1] } }),
+    JSON.stringify({ global: { archivedSessionIds: [s1] }, tables: {
+      workspaces: { ws: { defaultEnvironmentId: 'env', sessionIds: [s1] } },
+      environments: { env: { resources: [{ kind: 'dir', path: '/main' }, { kind: 'dir', path: '/secondary' }] } },
+    } }),
     'utf8',
   )
 
@@ -110,6 +113,10 @@ test('dsh-session-janitor: scan, slim (jsonl + zstd), prune & restore', async ()
   const { items } = await scanSessions(config, new Set())
   const target = items.find((x) => x.sessionId === s1)
   assert.equal(target.isProtectedActive, false)
+  for (const dir of ['/main', '/secondary']) {
+    const protectedConfig = buildJanitorConfig({ dshHome: root, keepWorkspaces: [dir] })
+    assert.deepEqual(selectPruneCandidates([target], protectedConfig), [])
+  }
   assert.ok(target.streamBytes > 0)
   assert.ok(target.metaLinesBytes > 0)
   assert.ok(target.offloadableToolBytes > 20000)
@@ -184,8 +191,9 @@ test('dsh-session-janitor: scan, slim (jsonl + zstd), prune & restore', async ()
   await fs.stat(s1Path)
   await fs.stat(path.join(projCacheDir, `${s1}.json`))
 
-  const restored = await restoreFromTrash(s1, config)
-  assert.equal(restored.restoredPath, s1Path)
+  await fs.appendFile(s1Path, 'new content\n')
+  await assert.rejects(restoreFromTrash(s1, config), /已存在/)
+  assert.match(await fs.readFile(s1Path, 'utf8'), /new content/)
 
   const delRes = await deleteTrashBucket(slimEntry.bucketName, config)
   assert.equal(delRes.bucketName, slimEntry.bucketName)

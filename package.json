@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-janitor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DeepSeek Harness headless storage governance plugin: scan .jsonl/.jsonl.zstd sessions, lossless slimming (strip stream chunks, deduplicate read meta.lines, offload large tool outputs), safe soft-delete to trash with restore.",
   "type": "module",
   "main": "index.js",
@@ -30,7 +30,8 @@
   ],
   "license": "MIT",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.0.0",
+    "dsh": "^0.3.0-rc.5 || ^0.4.0-rc.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.0",
@@ -38,7 +39,7 @@
     "@deepseek-ai/schemastery": "^3.18.0"
   },
   "scripts": {
-    "test": "node --test janitor.test.js"
+    "test": "node --test"
   },
   "dsh": {
     "bundle": {
@@ -49,7 +50,11 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-renderer",
-        "@deepseek-ai/dsh-client-ui-sidebar"
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-api-remote-access",
+        "@deepseek-ai/dsh-api-session-controller"
       ]
     }
   }

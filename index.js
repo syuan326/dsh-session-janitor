@@ -12,6 +12,7 @@ import {
   selectPruneCandidates,
   slimSessionFile,
   sweepExpiredTrash,
+  trashOneSession,
 } from './janitor.js'
 
 export const name = 'dsh-session-janitor'
@@ -157,6 +158,23 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   const getProtectedIds = () => collectActiveSessionIds(liveSessionsSvc, recentlyDisposedAt)
+  const changed = (sessionId) => {
+    try { ctx.emit('session-persistence/flush', [sessionId]) }
+    catch (error) { log.warn(`回收站变更后索引通知失败：${error}`) }
+  }
+  async function moveOne(sessionId, displayTitle) {
+    const trashPath = await trashOneSession(sessionId, config, {
+      persistence: ctx.get('sessionPersistence'), displayTitle,
+      isActive: id => !liveSessionsSvc || !!liveSessionsSvc.get(id) || getProtectedIds().has(id),
+    })
+    changed(sessionId)
+    return trashPath
+  }
+  async function restore(bucketName, sessionId) {
+    const result = bucketName ? await restoreTrashBucket(bucketName, config) : await restoreFromTrash(sessionId, config)
+    changed(result.sessionId)
+    return result
+  }
 
   // 1. 扫描会话磁盘占用与可回收空间
   ctx.tools.register(
@@ -335,10 +353,15 @@ export function apply(ctx, rawConfig = {}) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args) {
+        const shouldApply = Boolean(args?.apply) && !config.dryRun
+        if (shouldApply && Array.isArray(args.sessionIds) && args.sessionIds.length === 1 && ctx.get('sessionPersistence')?.reserveDeletion) {
+          const [id] = args.sessionIds
+          await moveOne(id)
+          return `已将会话 \`${id}\` 放入回收站，保留 ${config.trashRetentionDays} 天。`
+        }
         const protectedIds = getProtectedIds()
         const { items } = await scanSessions(config, protectedIds)
         const candidates = selectPruneCandidates(items, config, { sessionIds: args?.sessionIds })
-        const shouldApply = Boolean(args?.apply) && !config.dryRun
 
         const moved = []
         let swept = []
@@ -461,9 +484,7 @@ export function apply(ctx, rawConfig = {}) {
         const bucketName = String(args?.bucketName || '').trim()
         const sid = String(args?.sessionId || '').trim()
         if (!bucketName && !sid) throw new Error('必须提供 sessionId 或 bucketName')
-        const res = bucketName
-          ? await restoreTrashBucket(bucketName, config)
-          : await restoreFromTrash(sid, config)
+        const res = await restore(bucketName, sid)
         return [
           `已从回收站恢复会话 \`${res.sessionId}\`（备份类型：\`${res.kind}\`）`,
           `- 恢复路径：\`${res.restoredPath}\``,
@@ -498,6 +519,19 @@ export function apply(ctx, rawConfig = {}) {
               return
             }
 
+            if (req.method === 'POST' && pathname === '/api/dsh-session-janitor/trash/move') {
+              if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '') || req.headers['sec-fetch-site'] === 'cross-site') {
+                return sendJson(res, 403, { ok: false, error: '请求来源或格式不受支持。' })
+              }
+              const body = await readJsonBody(req, 8192)
+              try {
+                await moveOne(body?.sessionId, body?.displayTitle)
+              } catch (error) {
+                return sendJson(res, 409, { ok: false, error: error.message })
+              }
+              return sendJson(res, 200, { ok: true, data: { trash: await buildTrashPayload() } })
+            }
+
             if (req.method === 'POST' && pathname === '/api/dsh-session-janitor/trash/restore') {
               const body = await readJsonBody(req)
               const bucketName = String(body?.bucketName || '').trim()
@@ -506,9 +540,7 @@ export function apply(ctx, rawConfig = {}) {
                 sendJson(res, 400, { ok: false, error: '缺少 bucketName 或 sessionId' })
                 return
               }
-              const restored = bucketName
-                ? await restoreTrashBucket(bucketName, config)
-                : await restoreFromTrash(sessionId, config)
+              const restored = await restore(bucketName, sessionId)
               sendJson(res, 200, { ok: true, data: { restored, trash: await buildTrashPayload() } })
               return
             }

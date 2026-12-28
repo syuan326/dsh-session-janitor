@@ -10,67 +10,36 @@ window.__ModuleLoader__.load({
 
     const PLUGIN_ID = 'dsh-session-janitor'
     const STYLE_ID = 'dsh-session-janitor-styles'
-    const HOST_ATTR = 'data-dsh-janitor-trash-host'
     const API_BASE = '/api/dsh-session-janitor'
-    const SESSION_HEADER_RE = /^(会话|sessions|workspaces|工作区)$/i
 
     const CSS_TEXT = `
-.dsh-jt-host {
-  display: inline-flex;
-  align-items: center;
-  margin-left: 6px;
-  margin-right: auto;
-  flex: 0 0 auto;
-  min-width: 0;
-}
-
-.dsh-jt-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 7px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary, var(--dsw-alias-text-secondary, rgba(127, 127, 127, 0.85)));
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-}
-
-.dsh-jt-trigger:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12));
-  color: var(--dsw-alias-label-primary, var(--dsw-alias-text-primary, inherit));
-}
-
-.dsh-jt-trigger.has-items {
-  color: var(--dsw-alias-label-primary, var(--dsw-alias-text-primary, inherit));
-  background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.08));
-}
-
-.dsh-jt-trigger:focus-visible {
-  outline: 2px solid var(--dsw-alias-brand-primary, #3b82f6);
-  outline-offset: 1px;
-}
-
-.dsh-jt-count {
+:where(button.dsh-jt-trigger) {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
+  width: 28px;
+  height: 28px;
+  color: inherit;
+  padding: 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.dsh-jt-count {
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 13px;
+  padding: 0 2px;
+  box-sizing: border-box;
   border-radius: 999px;
-  background: rgba(239, 68, 68, 0.14);
-  color: #ef4444;
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1;
+  background: var(--dsw-alias-brand-primary, Highlight);
+  color: var(--dsw-alias-label-inverse, HighlightText);
+  font: 600 9px/13px system-ui;
+  text-align: center;
+  pointer-events: none;
 }
 
 .dsh-jt-backdrop {
@@ -451,22 +420,15 @@ window.__ModuleLoader__.load({
       return new Date(ms).toISOString().slice(0, 10)
     }
 
-    function isEnglishUi() {
-      if (typeof document === 'undefined') return false
-      const lang = String(document.documentElement?.lang || '').toLowerCase()
-      return lang.startsWith('en')
-    }
-
     // 模块内轻量状态总线：同步侧栏入口徽标与弹窗状态
-    let sharedTrash = { count: 0, totalBytes: 0, retentionDays: 7, dryRun: true, trashDir: '', entries: [] }
+    let sharedTrash = { count: 0, totalBytes: 0, trashDir: '', entries: [] }
     let modalOpen = false
-    let fetchInFlight = null
     const stateListeners = new Set()
 
-    function notifyAll() {
+    function notifyAll(showDeleted = false) {
       for (const fn of stateListeners) {
         try {
-          fn({ trash: sharedTrash, open: modalOpen })
+          fn({ trash: sharedTrash, open: modalOpen }, showDeleted)
         } catch {}
       }
     }
@@ -477,31 +439,90 @@ window.__ModuleLoader__.load({
       return () => stateListeners.delete(fn)
     }
 
-    function setModalOpen(next) {
-      if (modalOpen === next) return
+    function setModalOpen(next, showDeleted = false) {
+      if (modalOpen === next && !showDeleted) return
       modalOpen = next
-      notifyAll()
+      notifyAll(showDeleted)
       if (next) {
         refreshTrash().catch(() => {})
       }
     }
 
+    // 每个插件只维护一条请求链，槽位切换不重建轮询。
+    let polling = false
+    let timer = null
+    let pending = null
+    let failures = 0
+
+    let nextPollAt = 0
+
+    function resume() {
+      if (navigator.onLine === false && pending) {
+        pending.controller.abort()
+        pending = null
+        nextPollAt = 0
+      }
+      if (pending) return // Keep the in-flight timeout intact.
+      clearTimeout(timer)
+      if (!polling || document.hidden || navigator.onLine === false) return
+      const delay = nextPollAt - Date.now()
+      if (delay > 0) timer = setTimeout(resume, delay)
+      else refreshTrash().catch(() => {})
+    }
+
+    function startPolling() {
+      polling = true
+      failures = 0
+      nextPollAt = 0
+      window.addEventListener('focus', resume)
+      window.addEventListener('online', resume)
+      window.addEventListener('offline', resume)
+      document.addEventListener('visibilitychange', resume)
+      resume()
+      return () => {
+        polling = false
+        clearTimeout(timer)
+        pending?.controller.abort()
+        pending = null
+        window.removeEventListener('focus', resume)
+        window.removeEventListener('online', resume)
+        window.removeEventListener('offline', resume)
+        document.removeEventListener('visibilitychange', resume)
+      }
+    }
+
     async function refreshTrash() {
-      if (fetchInFlight) return fetchInFlight
-      fetchInFlight = fetch(`${API_BASE}/trash`, { credentials: 'same-origin' })
+      if (pending) return pending.promise
+      if (!polling || navigator.onLine === false) throw new Error('离线，恢复连接后将自动同步')
+      clearTimeout(timer)
+      const controller = new AbortController()
+      const before = sharedTrash
+      const request = { controller }
+      pending = request
+      timer = setTimeout(() => controller.abort(), 15_000)
+      request.promise = fetch(`${API_BASE}/trash`, { credentials: 'same-origin', signal: controller.signal })
         .then(async (resp) => {
           const json = await resp.json().catch(() => null)
-          if (!resp.ok || !json?.ok) {
-            throw new Error(json?.error || `HTTP ${resp.status}`)
-          }
+          if (!resp.ok || !json?.ok) throw new Error(json?.error || `HTTP ${resp.status}`)
+          if (pending !== request) return sharedTrash
+          failures = 0
+          // 请求期间写操作已返回更新的快照时，忽略旧 GET。
+          if (before !== sharedTrash) return sharedTrash
           sharedTrash = json.data
           notifyAll()
           return json.data
         })
-        .finally(() => {
-          fetchInFlight = null
+        .catch((err) => {
+          if (pending === request) failures = Math.min(6, failures + 1)
+          throw err
         })
-      return fetchInFlight
+        .finally(() => {
+          if (pending !== request) return
+          pending = null
+          nextPollAt = Date.now() + Math.min(240_000, 60_000 * 2 ** failures)
+          resume()
+        })
+      return request.promise
     }
 
     async function postTrashApi(endpoint, payload = {}) {
@@ -522,222 +543,82 @@ window.__ModuleLoader__.load({
       return json.data
     }
 
-    /**
-     * 定位左侧边栏“会话”标题行（位于“会话”文字与右侧搜索/筛选/新建图标之间）
-     * 优先在 [data-sidebar-scrollport] 内查找，若“会话”标题位于滚动区外则自动回退到侧栏父容器与 document.body
-     */
-    function findSessionsHeaderAnchorInRoot(root, requireLeftZone) {
-      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-      let node
-      while ((node = walker.nextNode())) {
-        const text = (node.nodeValue || '').trim()
-        if (!text || !SESSION_HEADER_RE.test(text)) continue
+    const trashPaths = [
+      'M3 6h18', 'M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2',
+      'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6', 'M10 11v6', 'M14 11v6',
+    ]
 
-        const parent = node.parentElement
-        if (!parent) continue
-        if (parent.closest(`[${HOST_ATTR}="1"]`) || parent.closest('.dsh-jt-backdrop')) continue
-        if (parent.closest('button')) continue
+    function TrashMenuIcon() {
+      return h('svg', {
+        width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+      }, trashPaths.map(d => h('path', { key: d, d })))
+    }
 
-        const pRect = parent.getBoundingClientRect()
-        if (pRect.width === 0 && pRect.height === 0) continue
-        if (requireLeftZone && (pRect.left > 320 || pRect.right > 440)) continue
+    function TrashHeaderAction({ busy, resolveText }) {
+      const [badge, setBadge] = useState(() => ({ count: sharedTrash.count, totalBytes: sharedTrash.totalBytes }))
+      useEffect(() => subscribe(({ trash: { count, totalBytes } }) => {
+        setBadge(prev => prev.count === count && prev.totalBytes === totalBytes ? prev : { count, totalBytes })
+      }), [])
+      const { count, totalBytes } = badge
+      const title = resolveText(count > 0 ? {
+        zh: `会话回收站（${count} 条备份，共 ${fmtSize(totalBytes)}）`,
+        en: `Session Trash (${count} items, ${fmtSize(totalBytes)})`,
+      } : { zh: '打开会话回收站', en: 'Open Session Trash' })
+      return h('button', {
+        type: 'button', className: 'dsh-jt-trigger', title, 'aria-label': title,
+        'aria-haspopup': 'dialog', disabled: busy, onClick: () => setModalOpen(true),
+      }, h(TrashMenuIcon), count > 0 && h('span', { className: 'dsh-jt-count', 'aria-hidden': true },
+        count > 99 ? '99+' : String(count)))
+    }
 
-        let row = parent.parentElement
-        for (let depth = 0; depth < 4 && row && row !== document.body; depth++) {
-          const rRect = row.getBoundingClientRect()
-          if (rRect.height >= 18 && rRect.height <= 56 && rRect.width >= 130 && rRect.width <= 440) {
-            const buttons = [...row.querySelectorAll('button')].filter(
-              (btn) => !btn.closest(`[${HOST_ATTR}="1"]`),
-            )
-            if (buttons.length >= 1) {
-              // 找到直接挂在 row 下的“会话”标签子节点，将回收站按钮插在它后面（紧邻“会话”与右侧图标之间）
-              let labelChild = parent
-              while (labelChild && labelChild.parentElement !== row) {
-                labelChild = labelChild.parentElement
+    function registerTrashMenu(ctx) {
+      const key = `${PLUGIN_ID}.move`
+      const t = (zh, en) => ctx.locale.resolveText({ zh, en })
+      const access = id => ctx.remoteAccess.source('session', id, 'workspace/archiveSession')
+      const moving = new Set()
+      ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({ name: 'contextMenu.icon', key }, TrashMenuIcon))
+      ctx.effect(() => ctx.contextMenus.register({
+        id: key, target: 'session', order: 700,
+        observe: ({ sessionId }) => [ctx.locale, access(sessionId)],
+        resolve: ({ sessionId, displayTitle }) => {
+          if (!sessionId || !access(sessionId).getSnapshot()) return []
+          return [{
+            id: 'move', label: t('放入回收站', 'Move to Trash'), icon: { key },
+            afterContent: true, danger: true, disabled: moving.has(sessionId),
+            run: async () => {
+              if (moving.has(sessionId) || !access(sessionId).getSnapshot()) return
+              const title = displayTitle?.trim().replace(/\s+/g, ' ') || sessionId
+              const name = title.length > 80 ? `${title.slice(0, 79)}…` : title
+              moving.add(sessionId)
+              try {
+                const trash = sharedTrash.dryRun === undefined ? await refreshTrash() : sharedTrash
+                if (trash.dryRun) {
+                  ctx.contextMenus.notify(t('仅预览模式，请先在插件设置中关闭 dryRun。', 'Turn off dryRun in plugin settings first.'), false)
+                  return
+                }
+                const days = trash.retentionDays
+                if (!window.confirm(t(`将「${name}」放入回收站？\n可在 ${days} 天内从会话回收站恢复。`,
+                  `Move “${name}” to Trash?\nYou can restore it from Trash within ${days} days.`))) return
+                await postTrashApi('/trash/move', { sessionId, displayTitle: title.slice(0, 512) })
+                ctx.contextMenus.notify(t('已放入回收站', 'Moved to Trash'), true, {
+                  label: t('查看回收站', 'View Trash'), run: () => setModalOpen(true, true),
+                  failureLabel: t('无法打开回收站', 'Could not open Trash'),
+                })
+                await ctx.sessions.refresh().catch(() => ctx.contextMenus.notify(t('已移入，请刷新会话列表。', 'Moved. Refresh the session list.'), false))
+              } catch (error) {
+                ctx.contextMenus.notify(t(`未能放入回收站：${error.message}`, `Could not move to Trash: ${error.message}`), false)
+              } finally {
+                moving.delete(sessionId)
               }
-              if (labelChild && labelChild.parentElement === row) {
-                return { row, labelChild }
-              }
-            }
-          }
-          row = row.parentElement
-        }
-      }
-      return null
+            },
+          }]
+        },
+      }))
     }
 
-    function findSessionsHeaderAnchor() {
-      if (typeof document === 'undefined' || !document.body) return null
-      const scrollport = document.querySelector('[data-sidebar-scrollport]')
-      if (scrollport) {
-        const hit = findSessionsHeaderAnchorInRoot(scrollport, false)
-        if (hit) return hit
-        const sidebarContainer = scrollport.closest('aside, nav') || scrollport.parentElement
-        if (sidebarContainer && sidebarContainer !== document.body) {
-          const parentHit = findSessionsHeaderAnchorInRoot(sidebarContainer, true)
-          if (parentHit) return parentHit
-        }
-      }
-      return findSessionsHeaderAnchorInRoot(document.body, true)
-    }
-
-    function createTrashSvgElement() {
-      const NS = 'http://www.w3.org/2000/svg'
-      const svg = document.createElementNS(NS, 'svg')
-      svg.setAttribute('width', '13')
-      svg.setAttribute('height', '13')
-      svg.setAttribute('viewBox', '0 0 24 24')
-      svg.setAttribute('fill', 'none')
-      svg.setAttribute('stroke', 'currentColor')
-      svg.setAttribute('stroke-width', '2')
-      svg.setAttribute('stroke-linecap', 'round')
-      svg.setAttribute('stroke-linejoin', 'round')
-      svg.setAttribute('aria-hidden', 'true')
-      for (const d of [
-        'M3 6h18',
-        'M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2',
-        'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6',
-        'M10 11v6',
-        'M14 11v6',
-      ]) {
-        const p = document.createElementNS(NS, 'path')
-        p.setAttribute('d', d)
-        svg.appendChild(p)
-      }
-      return svg
-    }
-
-    function createSidebarTrashAnchor() {
-      if (typeof document === 'undefined') return () => {}
-
-      let hostEl = null
-      let btnEl = null
-      let labelEl = null
-      let countEl = null
-      let observer = null
-      let rafId = null
-      let pollTimer = null
-
-      function ensureHostElements() {
-        if (hostEl) return hostEl
-        hostEl = document.createElement('span')
-        hostEl.setAttribute(HOST_ATTR, '1')
-        hostEl.className = 'dsh-jt-host'
-
-        btnEl = document.createElement('button')
-        btnEl.type = 'button'
-        btnEl.className = 'dsh-jt-trigger'
-        btnEl.appendChild(createTrashSvgElement())
-
-        labelEl = document.createElement('span')
-        btnEl.appendChild(labelEl)
-
-        countEl = document.createElement('span')
-        countEl.className = 'dsh-jt-count'
-        countEl.style.display = 'none'
-        btnEl.appendChild(countEl)
-
-        btnEl.addEventListener('click', (e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          setModalOpen(true)
-        })
-
-        hostEl.appendChild(btnEl)
-        return hostEl
-      }
-
-      function updateButtonVisual() {
-        if (!btnEl || !labelEl || !countEl) return
-        const en = isEnglishUi()
-        const count = Number(sharedTrash?.count) || 0
-        labelEl.textContent = en ? 'Trash' : '回收站'
-        if (count > 0) {
-          countEl.textContent = String(count)
-          countEl.style.display = 'inline-flex'
-          btnEl.classList.add('has-items')
-          btnEl.title = en
-            ? `Session Trash (${count} items, ${fmtSize(sharedTrash.totalBytes)})`
-            : `会话回收站（${count} 条备份，共 ${fmtSize(sharedTrash.totalBytes)}）`
-        } else {
-          countEl.style.display = 'none'
-          btnEl.classList.remove('has-items')
-          btnEl.title = en ? 'Open Session Trash' : '打开会话回收站'
-        }
-      }
-
-      function syncMount() {
-        const anchor = findSessionsHeaderAnchor()
-        if (!anchor) {
-          if (hostEl && hostEl.isConnected) hostEl.remove()
-          return
-        }
-        const el = ensureHostElements()
-        const { row, labelChild } = anchor
-        const targetNext = labelChild.nextSibling
-        if (el.parentElement !== row || el.previousSibling !== labelChild) {
-          row.insertBefore(el, targetNext)
-        }
-        updateButtonVisual()
-      }
-
-      function scheduleSync() {
-        if (rafId != null) return
-        rafId = requestAnimationFrame(() => {
-          rafId = null
-          syncMount()
-        })
-      }
-
-      function isAnchorStillValid() {
-        if (!hostEl || !hostEl.isConnected) return false
-        const prev = hostEl.previousElementSibling
-        if (!prev) return false
-        if (!SESSION_HEADER_RE.test((prev.textContent || '').trim())) return false
-        const rowRect = hostEl.parentElement?.getBoundingClientRect()
-        if (!rowRect || rowRect.width < 130) return false
-        return true
-      }
-
-      const unsubscribe = subscribe(() => {
-        updateButtonVisual()
-        if (!isAnchorStillValid()) scheduleSync()
-      })
-
-      observer = new MutationObserver(() => {
-        if (!isAnchorStillValid()) {
-          scheduleSync()
-        }
-      })
-      if (document.body) {
-        observer.observe(document.body, { childList: true, subtree: true })
-      }
-
-      const onFocus = () => {
-        refreshTrash().catch(() => {})
-        scheduleSync()
-      }
-      window.addEventListener('focus', onFocus)
-      window.addEventListener('resize', scheduleSync)
-
-      syncMount()
-      refreshTrash().catch(() => {})
-      pollTimer = setInterval(() => {
-        refreshTrash().catch(() => {})
-      }, 30000)
-
-      return () => {
-        unsubscribe()
-        if (observer) observer.disconnect()
-        if (rafId != null) cancelAnimationFrame(rafId)
-        if (pollTimer) clearInterval(pollTimer)
-        window.removeEventListener('focus', onFocus)
-        window.removeEventListener('resize', scheduleSync)
-        if (hostEl && hostEl.isConnected) hostEl.remove()
-      }
-    }
-
-    function TrashModalOverlay() {
+    function TrashModalOverlay({ refreshSessions, useDocumentPortal }) {
+      const Portal = useDocumentPortal()
       const [snap, setSnap] = useState(() => ({ trash: sharedTrash, open: modalOpen }))
       const [filterKind, setFilterKind] = useState('all')
       const [keyword, setKeyword] = useState('')
@@ -747,7 +628,16 @@ window.__ModuleLoader__.load({
       const [banner, setBanner] = useState(null)
       const searchRef = useRef(null)
 
-      useEffect(() => subscribe(setSnap), [])
+      useEffect(() => subscribe((next, showDeleted) => {
+        if (showDeleted) {
+          setFilterKind('deleted-session')
+          setKeyword('')
+          setBanner(null)
+          setConfirmEmpty(false)
+          setConfirmDeleteKey('')
+        }
+        setSnap(prev => !prev.open && !next.open ? prev : next)
+      }), [])
 
       useEffect(() => {
         if (!snap.open) {
@@ -808,10 +698,11 @@ window.__ModuleLoader__.load({
         try {
           const data = await postTrashApi('/trash/restore', { bucketName: item.bucketName })
           const r = data?.restored
-          const extra =
-            r?.kind === 'deleted-session'
-              ? '（若左侧会话列表未立即显示，重启一次 DSH 即可重新加载索引）'
-              : '（已覆盖回原会话文件）'
+          let extra = '（已覆盖回原会话文件）'
+          if (r?.kind === 'deleted-session') {
+            extra = '（回收站中仍保留备份）'
+            try { await refreshSessions() } catch { extra = '（备份仍保留，请刷新页面更新列表）' }
+          }
           setBanner({
             type: 'ok',
             text: `已恢复「${r?.title || item.title}」→ ${r?.restoredPath || item.originalPath} ${extra}`,
@@ -821,7 +712,7 @@ window.__ModuleLoader__.load({
         } finally {
           setBusyKey('')
         }
-      }, [])
+      }, [refreshSessions])
 
       const handleDelete = useCallback(async (item) => {
         if (confirmDeleteKey !== item.bucketName) {
@@ -890,7 +781,7 @@ window.__ModuleLoader__.load({
 
       const trash = snap.trash || {}
 
-      return h(
+      const backdrop = h(
         'div',
         {
           className: 'dsh-jt-backdrop',
@@ -916,7 +807,7 @@ window.__ModuleLoader__.load({
                 { className: 'dsh-jt-title-row' },
                 h('h2', { className: 'dsh-jt-title' }, '会话回收站'),
                 h('span', { className: 'dsh-jt-badge neutral' }, `${trash.count || 0} 条 · ${fmtSize(trash.totalBytes || 0)}`),
-                h('span', { className: 'dsh-jt-badge neutral' }, `保留 ${trash.retentionDays || 7} 天`),
+                trash.retentionDays && h('span', { className: 'dsh-jt-badge neutral' }, `保留 ${trash.retentionDays} 天`),
                 trash.dryRun && h('span', { className: 'dsh-jt-badge expired' }, 'dryRun 预览锁定'),
               ),
               h('div', { className: 'dsh-jt-sub' }, trash.trashDir || '$DSH_HOME/storages/dsh-session-janitor-trash'),
@@ -1050,7 +941,7 @@ window.__ModuleLoader__.load({
                         h(
                           'div',
                           null,
-                          '使用 janitor_prune 软删除旧会话，或使用 janitor_slim 瘦身前生成的原文件备份都会自动保存在这里，可随时一键原路恢复。',
+                          '点击会话右侧的「…」→「放入回收站」，就能在这里找到并恢复会话。瘦身前的备份也会保存在这里。',
                         ),
                         trash.dryRun &&
                           h(
@@ -1134,17 +1025,21 @@ window.__ModuleLoader__.load({
           ),
         ),
       )
+      // The mobile drawer sits above shell.overlay, regardless of its children's z-index.
+      return h(Portal, null, backdrop)
     }
 
     exports.name = PLUGIN_ID
-    exports.inject = ['slots']
+    exports.inject = ['slots', 'sessions']
     exports.apply = function apply(ctx) {
-      const disposeStyles = ensureStyles()
-      const disposeAnchor = createSidebarTrashAnchor()
-
-      ctx.effect(() => () => {
-        disposeAnchor()
-        disposeStyles()
+      ctx.inject(['contextMenus', 'locale', 'remoteAccess'], registerTrashMenu)
+      ctx.effect(startPolling)
+      ctx.effect(ensureStyles)
+      ctx.inject(['locale', 'slots'], ctx => {
+        const name = 'sidebar.workspaces.header.action'
+        ctx.slots.inject(name, () => ctx.slots.register({
+          name, id: `${PLUGIN_ID}-trash`, inject: () => ({ resolveText: text => ctx.locale.resolveText(text) }),
+        }, TrashHeaderAction))
       })
 
       ctx.slots.inject('shell.overlay', () =>
@@ -1154,6 +1049,7 @@ window.__ModuleLoader__.load({
             id: `${PLUGIN_ID}-trash-modal`,
             order: 50,
             label: '会话回收站',
+            inject: () => ({ refreshSessions: () => ctx.sessions.refresh() }),
           },
           TrashModalOverlay,
         ),
